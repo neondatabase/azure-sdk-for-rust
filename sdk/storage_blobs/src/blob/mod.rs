@@ -296,3 +296,21 @@ impl Blob {
 pub(crate) fn copy_status_from_headers(headers: &Headers) -> azure_core::Result<CopyStatus> {
     headers.get_as(&headers::COPY_STATUS)
 }
+
+/// `None` when the reply has no `x-ms-copy-status`; an error only when it is present but unparsable.
+pub(crate) fn copy_status_from_headers_optional(
+    headers: &Headers,
+) -> azure_core::Result<Option<CopyStatus>> {
+    headers.get_optional_as(&headers::COPY_STATUS)
+}
+
+/// `None` when `name` is absent; an error only when it is present but not an RFC 1123 date.
+pub(crate) fn rfc1123_from_headers_optional(
+    headers: &Headers,
+    name: &headers::HeaderName,
+) -> azure_core::Result<Option<time::OffsetDateTime>> {
+    headers
+        .get_optional_str(name)
+        .map(azure_core::date::parse_rfc1123)
+        .transpose()
+}
