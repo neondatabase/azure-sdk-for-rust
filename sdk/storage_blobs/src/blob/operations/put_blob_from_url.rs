@@ -1,4 +1,7 @@
-use crate::{blob::SourceContentMD5, prelude::*};
+use crate::{
+    blob::{rfc1123_from_headers_optional, SourceContentMD5},
+    prelude::*,
+};
 use azure_core::{headers::*, prelude::*, RequestId, Url};
 use azure_storage::{headers::consistency_from_headers, ConsistencyCRC64, ConsistencyMD5};
 use time::OffsetDateTime;
@@ -71,34 +74,33 @@ impl PutBlobFromUrlBuilder {
     }
 }
 
+/// The parsed Put Blob From URL reply.
+///
+/// The blob is written once Azure returns a 2xx, so a missing header is not an
+/// error and each field is `None` when its header is absent. A header that is
+/// present but malformed is still an error.
 #[derive(Debug, Clone)]
 pub struct PutBlobFromUrlResponse {
-    pub etag: String,
-    pub last_modified: OffsetDateTime,
+    pub etag: Option<String>,
+    pub last_modified: Option<OffsetDateTime>,
     pub content_md5: Option<ConsistencyMD5>,
     pub content_crc64: Option<ConsistencyCRC64>,
-    pub request_id: RequestId,
-    pub date: OffsetDateTime,
-    pub request_server_encrypted: bool,
+    pub request_id: Option<RequestId>,
+    pub date: Option<OffsetDateTime>,
+    pub request_server_encrypted: Option<bool>,
 }
 
 impl PutBlobFromUrlResponse {
     pub fn from_headers(headers: &Headers) -> azure_core::Result<PutBlobFromUrlResponse> {
-        let etag = etag_from_headers(headers)?;
-        let last_modified = last_modified_from_headers(headers)?;
         let (content_md5, content_crc64) = consistency_from_headers(headers)?;
-        let request_id = request_id_from_headers(headers)?;
-        let date = date_from_headers(headers)?;
-        let request_server_encrypted = request_server_encrypted_from_headers(headers)?;
-
         Ok(PutBlobFromUrlResponse {
-            etag,
-            last_modified,
+            etag: headers.get_optional_string(&ETAG),
+            last_modified: rfc1123_from_headers_optional(headers, &LAST_MODIFIED)?,
             content_md5,
             content_crc64,
-            request_id,
-            date,
-            request_server_encrypted,
+            request_id: headers.get_optional_as(&REQUEST_ID)?,
+            date: rfc1123_from_headers_optional(headers, &DATE)?,
+            request_server_encrypted: headers.get_optional_as(&REQUEST_SERVER_ENCRYPTED)?,
         })
     }
 }
@@ -128,9 +130,7 @@ mod tests {
             _next: &[Arc<dyn Policy>],
         ) -> PolicyResult {
             *self.captured.lock().unwrap() = Some(request.clone());
-            // Synthesize an empty 201 so the pipeline returns cleanly. The
-            // operation's response parser will fail on the empty headers,
-            // but the request has already been captured by then.
+            // Synthesize an empty 201 so the pipeline returns cleanly.
             let body: BytesStream = Bytes::new().into();
             Ok(Response::new(
                 StatusCode::Created,
@@ -151,9 +151,9 @@ mod tests {
             .blob_client("container", "blob");
 
         let src: Url = "https://other.blob.core.windows.net/c/b".parse().unwrap();
-        // Result is ignored: response parsing fails on the synthetic empty
-        // body, but the request has been captured by the transport policy.
-        let _ = blob.put_blob_from_url(src).into_future().await;
+        // The reply has no headers at all; it must still parse.
+        let response = blob.put_blob_from_url(src).into_future().await.unwrap();
+        assert!(response.etag.is_none() && response.request_server_encrypted.is_none());
 
         let captured = captor
             .captured
@@ -167,5 +167,36 @@ mod tests {
             Some("2026-02-06"),
             "put_blob_from_url must send x-ms-version: 2026-02-06",
         );
+    }
+
+    #[test]
+    fn parses_reply_with_and_without_each_header() {
+        const ALL: [(&str, &str); 5] = [
+            ("etag", "\"0x8DCF\""),
+            ("last-modified", "Fri, 09 Oct 2026 10:00:00 GMT"),
+            ("x-ms-request-id", "00000000-0000-0000-0000-000000000001"),
+            ("date", "Fri, 09 Oct 2026 10:00:01 GMT"),
+            ("x-ms-request-server-encrypted", "true"),
+        ];
+        let headers_without = |missing: &str| {
+            let mut headers = Headers::new();
+            for (name, value) in ALL {
+                if name != missing {
+                    headers.insert(HeaderName::from_static(name), value);
+                }
+            }
+            headers
+        };
+        let full = PutBlobFromUrlResponse::from_headers(&headers_without("")).unwrap();
+        assert!(full.etag.is_some() && full.last_modified.is_some() && full.date.is_some());
+        assert!(full.request_id.is_some());
+        assert_eq!(full.request_server_encrypted, Some(true));
+        for (name, _) in ALL {
+            PutBlobFromUrlResponse::from_headers(&headers_without(name))
+                .unwrap_or_else(|e| panic!("reply without {name} failed to parse: {e}"));
+        }
+        let mut malformed = headers_without("");
+        malformed.insert(REQUEST_SERVER_ENCRYPTED, "maybe");
+        assert!(PutBlobFromUrlResponse::from_headers(&malformed).is_err());
     }
 }
